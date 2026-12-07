@@ -6,14 +6,14 @@ use std::path::Path;
 use v100_unlock::bar0::{Access, Bar0, Regs};
 use v100_unlock::error::Error;
 use v100_unlock::mmap::MmapBar0;
-use v100_unlock::regs::{fbpa_coeff, BAR0_SIZE, HBMPLL_COEFF_MC, PMC_BOOT_0};
+use v100_unlock::regs::{fbpa_coeff, Chip, BAR0_SIZE, HBMPLL_COEFF_MC, PMC_BOOT_0};
 use v100_unlock::sim::{Fault, SimCard, SimClock};
 
 #[test]
 fn the_write_only_multicast_window_is_never_read() {
     let clock = SimClock::new();
     let sim = SimCard::v100(&clock);
-    let regs = Regs::new(&sim, Access::ReadWrite);
+    let regs = Regs::new(&sim, Access::ReadWrite, Chip::Gv100);
     for off in [0x98_8000, HBMPLL_COEFF_MC, 0x98_BFFC] {
         assert_eq!(regs.read(off), Err(Error::Forbidden(off)));
     }
@@ -25,7 +25,7 @@ fn the_write_only_multicast_window_is_never_read() {
 fn misaligned_and_out_of_range_offsets_are_refused() {
     let clock = SimClock::new();
     let sim = SimCard::v100(&clock);
-    let regs = Regs::new(&sim, Access::ReadWrite);
+    let regs = Regs::new(&sim, Access::ReadWrite, Chip::Gv100);
     let end = BAR0_SIZE as u32;
     assert_eq!(regs.read(0x90_3C91), Err(Error::Misaligned(0x90_3C91)));
     assert_eq!(regs.read(end), Err(Error::OutOfRange(end)));
@@ -37,7 +37,7 @@ fn misaligned_and_out_of_range_offsets_are_refused() {
 fn a_read_only_mapping_refuses_writes() {
     let clock = SimClock::new();
     let sim = SimCard::v100(&clock);
-    let regs = Regs::new(&sim, Access::ReadOnly);
+    let regs = Regs::new(&sim, Access::ReadOnly, Chip::Gv100);
     assert_eq!(regs.write(HBMPLL_COEFF_MC, 0), Err(Error::ReadOnly));
     assert!(sim.writes().is_empty());
 }
@@ -46,10 +46,13 @@ fn a_read_only_mapping_refuses_writes() {
 fn the_canary_is_pmc_boot_0() {
     let clock = SimClock::new();
     let v100 = SimCard::v100(&clock);
-    assert_eq!(Regs::new(&v100, Access::ReadOnly).canary(), Ok(()));
+    assert_eq!(
+        Regs::new(&v100, Access::ReadOnly, Chip::Gv100).canary(),
+        Ok(())
+    );
     let other = SimCard::new(&clock, 0x1db1, 65, Fault::NotGv100);
     assert!(matches!(
-        Regs::new(&other, Access::ReadOnly).canary(),
+        Regs::new(&other, Access::ReadOnly, Chip::Gv100).canary(),
         Err(Error::Canary { .. })
     ));
 }
@@ -73,6 +76,7 @@ fn the_mmap_backend_maps_a_16_mib_bar() {
         let regs = Regs::new(
             MmapBar0::open(&path, Access::ReadWrite).unwrap(),
             Access::ReadWrite,
+            Chip::Gv100,
         );
         regs.write(fbpa_coeff(3), 0x0001_4E02).unwrap();
     }

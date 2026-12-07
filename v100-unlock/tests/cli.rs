@@ -75,7 +75,7 @@ fn bad_command_lines_are_refused() {
         "apply --simulate many",
         "apply --turbo",
         "apply --ndiv",
-        "apply --ndiv 59",
+        "apply --ndiv 52",
         "apply --ndiv 83",
         "apply --ndiv x",
         "restore --ndiv 70",
@@ -196,7 +196,7 @@ fn card_selects_a_subset() {
 fn a_card_that_is_not_there_is_refused() {
     let (code, _, err) = v100_unlock("apply --simulate 2 --card 0000:09:00.0", false);
     assert_eq!(code, 2);
-    assert!(err.contains("no Tesla V100 at 0000:09:00.0"), "{err}");
+    assert!(err.contains("no supported card at 0000:09:00.0"), "{err}");
 }
 
 #[test]

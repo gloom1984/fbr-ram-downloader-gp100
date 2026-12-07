@@ -12,12 +12,13 @@ use crate::meter::{mean, measure, on_target};
 use crate::outcome::{Kind, Outcome};
 use crate::pll::{restore, set_coeff, survey};
 use crate::protocol::Line;
-use crate::regs::{Coeff, STOCK_MDIV, STOCK_PLDIV};
+use crate::regs::{Chip, Coeff};
 use crate::text;
 
-/// The daily clock: 1053 MHz, memtest-clean and byte-identical in serving.
+/// The GV100 daily clock: 1053 MHz, memtest-clean and byte-identical in
+/// serving. The GP100 daily clock is 837 MHz; see [`Chip::daily_ndiv`].
 pub const DAILY_NDIV: u8 = 78;
-/// The sprint clock: 1080 MHz, for short benchmark runs.
+/// The GV100 sprint clock: 1080 MHz, for short benchmark runs.
 pub const SPRINT_NDIV: u8 = 80;
 /// The highest clock this tool sets, or starts from: 1107 MHz, the V100S
 /// rating and the top of the v100-overclock ladders.
@@ -42,9 +43,10 @@ impl Goal {
     /// clock it ships at (the V100S ships at 1107 MHz); a custom NDIV below
     /// it is refused instead.
     fn ndiv_for(self, model: &Model) -> u8 {
+        let chip = model.chip;
         match self {
-            Goal::Daily => DAILY_NDIV.max(model.stock_ndiv),
-            Goal::Sprint => SPRINT_NDIV.max(model.stock_ndiv),
+            Goal::Daily => chip.daily_ndiv().max(model.stock_ndiv),
+            Goal::Sprint => chip.sprint_ndiv().max(model.stock_ndiv),
             Goal::Custom(ndiv) => ndiv,
             Goal::Stock => model.stock_ndiv,
         }
@@ -97,7 +99,7 @@ pub fn run<B: Bar0>(
     emit: &mut dyn FnMut(Line),
 ) -> Outcome {
     if units.is_empty() {
-        return Outcome::new(Kind::Refused, "no Tesla V100 found");
+        return Outcome::new(Kind::Refused, "no supported card found");
     }
     let mut io = Io {
         clock,
@@ -134,7 +136,7 @@ fn plan<B: Bar0>(units: &[Unit<B>], goal: Goal, io: &mut Io) -> Result<Vec<Plan>
             let label = text::label(&unit.card, i, total);
             io.step(
                 span(0.0, SURVEYED, i + 1, total),
-                text::surveyed(&label, from, plan.changes()),
+                text::surveyed(unit.card.model.chip, &label, from, plan.changes()),
             );
             Ok(plan)
         })
@@ -142,11 +144,13 @@ fn plan<B: Bar0>(units: &[Unit<B>], goal: Goal, io: &mut Io) -> Result<Vec<Plan>
 }
 
 /// Only start from a state this tool understands: the stock PLL dividers and
-/// a clock from the card's stock up to [`MAX_NDIV`]. A custom goal must not
-/// be below the card's stock.
+/// a clock from the card's stock up to its ceiling. A custom goal must be at
+/// or above the card's stock and at or below its ceiling — on a GP100, 864 MHz
+/// (NDIV 64) failed text-diff tests, so 63 is the top.
 fn check_known(card: &Card, from: Coeff, goal: Goal) -> Result<(), Outcome> {
     let who = card.bdf.short();
-    if (from.mdiv(), from.pldiv()) != (STOCK_MDIV, STOCK_PLDIV) {
+    let chip = card.model.chip;
+    if (from.mdiv(), from.pldiv()) != (chip.stock_mdiv(), chip.stock_pldiv()) {
         return Err(refuse(format!(
             "{who}: unexpected PLL dividers (MDIV {}, PLDIV {}); reboot to reset them",
             from.mdiv(),
@@ -158,20 +162,32 @@ fn check_known(card: &Card, from: Coeff, goal: Goal) -> Result<(), Outcome> {
         if ndiv < stock {
             return Err(refuse(format!(
                 "{who}: NDIV {ndiv} ({:.1} MHz) is below this card's stock {:.1} MHz",
-                from.with_ndiv(ndiv).mhz(),
-                from.with_ndiv(stock).mhz()
+                chip.mhz(from.with_ndiv(ndiv)),
+                chip.mhz(from.with_ndiv(stock))
+            )));
+        }
+        if ndiv > chip.max_ndiv() {
+            let reason = match chip.ceiling_reason() {
+                Some(reason) => format!(": {reason}"),
+                None => String::new(),
+            };
+            return Err(refuse(format!(
+                "{who}: NDIV {ndiv} ({:.1} MHz) is above this card's ceiling of {} ({:.1} MHz){reason}",
+                chip.mhz(from.with_ndiv(ndiv)),
+                chip.max_ndiv(),
+                chip.mhz(from.with_ndiv(chip.max_ndiv()))
             )));
         }
     }
-    let ceiling = MAX_NDIV.max(stock);
+    let ceiling = chip.max_ndiv().max(stock);
     if (stock..=ceiling).contains(&from.ndiv()) {
         return Ok(());
     }
     Err(refuse(format!(
         "{who}: memory clock is {:.1} MHz, outside {:.1}–{:.1} MHz; reboot to reset it",
-        from.mhz(),
-        from.with_ndiv(stock).mhz(),
-        from.with_ndiv(ceiling).mhz()
+        chip.mhz(from),
+        chip.mhz(from.with_ndiv(stock)),
+        chip.mhz(from.with_ndiv(ceiling))
     )))
 }
 
@@ -189,7 +205,7 @@ fn change<B: Bar0>(units: &[Unit<B>], plans: &[Plan], io: &mut Io) -> Result<Vec
                 let label = text::label(&unit.card, i, units.len());
                 io.step(
                     span(SURVEYED, CHANGED, k + 1, todo.len()),
-                    text::locked(&label, plan.to, locked.elapsed),
+                    text::locked(unit.card.model.chip, &label, plan.to, locked.elapsed),
                 );
                 touched.push(i);
             }
@@ -208,41 +224,76 @@ fn change<B: Bar0>(units: &[Unit<B>], plans: &[Plan], io: &mut Io) -> Result<Vec
     Ok(touched)
 }
 
-/// Measure every card in one window, changed or not: a card is at the target
-/// only when its clock says so. Returns each card's metered MHz.
+/// Verify every card, changed or not: a GV100 is metered from its DRAM cycle
+/// counters in one shared window, a GP100 — whose counters nobody knows — is
+/// re-surveyed, its registers being the only proof. Returns each card's
+/// verified MHz.
 fn verify<B: Bar0>(
     units: &[Unit<B>],
     plans: &[Plan],
     touched: &[usize],
     io: &mut Io,
 ) -> Result<Vec<f64>, Outcome> {
-    let regs: Vec<&Regs<B>> = units.iter().map(|unit| &unit.regs).collect();
-    let results = measure(&regs, io.clock);
+    let meterable: Vec<&Regs<B>> = units
+        .iter()
+        .filter(|unit| unit.card.model.chip == Chip::Gv100)
+        .map(|unit| &unit.regs)
+        .collect();
+    let results = measure(&meterable, io.clock);
     // Checked after the 500 ms window: a caller gone by now must not be told
     // "done" while the cards stay changed.
     if (io.cancelled)() {
         return Err(roll_back(units, plans, touched, &[], "cancelled", io));
     }
-    let mut metered = Vec::with_capacity(units.len());
-    for (i, result) in results.into_iter().enumerate() {
-        let (card, want) = (&units[i].card, plans[i].to.mhz());
-        let (stranded, reason) = match result {
-            Ok(rates) if on_target(&rates, want) => {
-                let label = text::label(card, i, units.len());
+    let mut metered = results.into_iter();
+    let mut verified = Vec::with_capacity(units.len());
+    for (i, unit) in units.iter().enumerate() {
+        let card = &units[i].card;
+        let plan = &plans[i];
+        let label = text::label(card, i, units.len());
+        let want = card.model.chip.mhz(plan.to);
+        if card.model.chip == Chip::Gv100 {
+            let (stranded, reason) = match metered.next().expect("one result per GV100") {
+                Ok(rates) if on_target(&rates, want) => {
+                    io.step(
+                        span(CHANGED, METERED, i + 1, units.len()),
+                        text::metered(&label, mean(&rates)),
+                    );
+                    verified.push(mean(&rates));
+                    continue;
+                }
+                Ok(rates) => (vec![], text::off_target(card, mean(&rates), want)),
+                Err(e) if e.is_fatal() => (vec![i], text::failed(card, &e)),
+                Err(e) => (vec![], text::failed(card, &e)),
+            };
+            return Err(roll_back(units, plans, touched, &stranded, &reason, io));
+        }
+        // GP100: no DRAM counters are known, so the registers are the proof.
+        let (stranded, reason) = match survey(&unit.regs) {
+            Ok(got) if got == plan.to => {
                 io.step(
                     span(CHANGED, METERED, i + 1, units.len()),
-                    text::metered(&label, mean(&rates)),
+                    text::verified(&label, want),
                 );
-                metered.push(mean(&rates));
+                verified.push(want);
                 continue;
             }
-            Ok(rates) => (vec![], text::off_target(card, mean(&rates), want)),
+            Ok(got) => (
+                vec![],
+                text::failed(
+                    card,
+                    &Error::Readback {
+                        want: plan.to.0,
+                        got: got.0,
+                    },
+                ),
+            ),
             Err(e) if e.is_fatal() => (vec![i], text::failed(card, &e)),
             Err(e) => (vec![], text::failed(card, &e)),
         };
         return Err(roll_back(units, plans, touched, &stranded, &reason, io));
     }
-    Ok(metered)
+    Ok(verified)
 }
 
 /// Put every touched card back by writing its original coefficient once, or
@@ -270,8 +321,10 @@ fn roll_back<B: Bar0>(
                     && restore(&unit.regs, plan.from, io.clock).is_err());
             io.note(match (lost, was_changed) {
                 (true, _) => text::stranded(&unit.card),
-                (false, true) => text::put_back(&unit.card, plan.from),
-                (false, false) => text::unchanged(&unit.card, plan.from, None),
+                (false, true) => text::put_back(unit.card.model.chip, &unit.card, plan.from),
+                (false, false) => {
+                    text::unchanged(unit.card.model.chip, &unit.card, plan.from, None)
+                }
             });
             lost
         })
@@ -304,26 +357,43 @@ fn finish<B: Bar0>(
 ) -> Outcome {
     if dry {
         for (unit, plan) in units.iter().zip(plans) {
-            io.note(text::would_change(&unit.card, plan.from, plan.to));
+            io.note(text::would_change(
+                unit.card.model.chip,
+                &unit.card,
+                plan.from,
+                plan.to,
+            ));
         }
     } else {
         for ((unit, plan), &mhz) in units.iter().zip(plans).zip(metered) {
+            let chip = unit.card.model.chip;
             io.note(if plan.changes() {
-                text::changed(&unit.card, plan.from, plan.to, mhz)
+                if chip.has_meter() {
+                    text::changed(chip, &unit.card, plan.from, plan.to, mhz)
+                } else {
+                    text::changed_reg(chip, &unit.card, plan.from, plan.to)
+                }
+            } else if chip.has_meter() {
+                text::unchanged(chip, &unit.card, plan.from, Some(mhz))
             } else {
-                text::unchanged(&unit.card, plan.from, Some(mhz))
+                text::unchanged_reg(chip, &unit.card, plan.from)
             });
         }
     }
     if let Goal::Custom(ndiv) = goal {
-        if ndiv != DAILY_NDIV {
-            io.note(text::unvalidated(plans[0].to.with_ndiv(ndiv)));
+        let chip = units[0].card.model.chip;
+        if ndiv != chip.daily_ndiv() {
+            io.note(text::unvalidated(chip, plans[0].to.with_ndiv(ndiv)));
         }
     }
     if !dry && goal != Goal::Stock {
         io.note(text::VOLATILE.to_string());
     }
-    let pairs: Vec<(Coeff, Coeff)> = plans.iter().map(|p| (p.from, p.to)).collect();
+    let pairs: Vec<(Coeff, Coeff, Chip)> = units
+        .iter()
+        .zip(plans)
+        .map(|(unit, plan)| (plan.from, plan.to, unit.card.model.chip))
+        .collect();
     let kind = if dry { Kind::Dry } else { Kind::Done };
     let summary = if dry {
         text::dry_headline(&pairs, goal == Goal::Stock)

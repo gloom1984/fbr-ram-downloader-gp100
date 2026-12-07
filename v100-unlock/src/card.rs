@@ -1,4 +1,4 @@
-//! Finding the Tesla V100s in a machine.
+//! Finding the Tesla V100s and Tesla P100s in a machine.
 
 use std::fmt;
 use std::fs;
@@ -7,18 +7,21 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use crate::error::Error;
+use crate::regs::Chip;
 
 /// Where Linux lists PCI devices.
 pub const SYSFS_PCI: &str = "/sys/bus/pci/devices";
 const NVIDIA: u16 = 0x10de;
 
-/// A Tesla V100 board, by PCI device ID.
+/// A board this tool knows, by PCI device ID.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Model {
     pub device_id: u16,
     pub name: &'static str,
     /// The memory clock it ships at (13.5 MHz per step at stock dividers).
     pub stock_ndiv: u8,
+    /// Which HBM2 generation: register layout, canary, clock formula.
+    pub chip: Chip,
 }
 
 const fn v100(device_id: u16, name: &'static str) -> Model {
@@ -26,6 +29,16 @@ const fn v100(device_id: u16, name: &'static str) -> Model {
         device_id,
         name,
         stock_ndiv: 65,
+        chip: Chip::Gv100,
+    }
+}
+
+const fn p100(device_id: u16, name: &'static str) -> Model {
+    Model {
+        device_id,
+        name,
+        stock_ndiv: 53,
+        chip: Chip::Gp100,
     }
 }
 
@@ -40,6 +53,7 @@ pub const V100_MODELS: &[Model] = &[
         device_id: 0x1db3,
         name: "V100-FHHL-16GB",
         stock_ndiv: 60,
+        chip: Chip::Gv100,
     },
     v100(0x1db4, "V100-PCIE-16GB"),
     v100(0x1db5, "V100-SXM2-32GB"),
@@ -54,11 +68,22 @@ pub const V100_MODELS: &[Model] = &[
         device_id: 0x1df6,
         name: "V100S-PCIE-32GB",
         stock_ndiv: 82,
+        chip: Chip::Gv100,
     },
 ];
 
+/// Every Tesla P100 in the PCI ID database. Four HBM2 stacks at sites 2, 6,
+/// 10 and 14, shipping at 715.5 MHz (732 GB/s).
+pub const GP100_MODELS: &[Model] = &[
+    p100(0x15b8, "Tesla P100-PCIE-16GB"),
+    p100(0x15f8, "Tesla P100-SXM2-16GB"),
+];
+
 pub fn model_for(device_id: u16) -> Option<&'static Model> {
-    V100_MODELS.iter().find(|m| m.device_id == device_id)
+    V100_MODELS
+        .iter()
+        .chain(GP100_MODELS)
+        .find(|m| m.device_id == device_id)
 }
 
 /// A PCI address in sysfs form, `dddd:bb:dd.f`, lowercase.
@@ -108,7 +133,7 @@ impl fmt::Display for Bdf {
     }
 }
 
-/// One Tesla V100 in this machine.
+/// One supported card in this machine.
 #[derive(Clone, Debug)]
 pub struct Card {
     pub bdf: Bdf,
@@ -122,8 +147,8 @@ impl Card {
     }
 }
 
-/// Every Tesla V100 under `sysfs`, in PCI order. A machine without PCI sysfs
-/// (macOS, a container) simply has none.
+/// Every supported card under `sysfs`, in PCI order. A machine without PCI
+/// sysfs (macOS, a container) simply has none.
 pub fn discover(sysfs: &Path) -> Result<Vec<Card>, Error> {
     let entries = match fs::read_dir(sysfs) {
         Ok(entries) => entries,

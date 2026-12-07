@@ -175,7 +175,7 @@ fn no_cards_is_a_refusal() {
     let (outcome, _) = Rig::v100s(0).go(Goal::Daily, &never);
     assert_eq!(outcome.kind, Kind::Refused);
     assert!(
-        outcome.summary.contains("no Tesla V100"),
+        outcome.summary.contains("no supported card"),
         "{}",
         outcome.summary
     );

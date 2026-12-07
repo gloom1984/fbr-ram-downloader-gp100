@@ -93,7 +93,7 @@ fn lock_at(paths: &[&str]) -> Result<File, Outcome> {
 /// The cards the user named, in PCI order; every card if none was named.
 pub fn select(cards: Vec<Card>, wanted: &[Bdf]) -> Result<Vec<Card>, Outcome> {
     if let Some(missing) = wanted.iter().find(|w| !cards.iter().any(|c| &c.bdf == *w)) {
-        return Err(refused(format!("no Tesla V100 at {missing}")));
+        return Err(refused(format!("no supported card at {missing}")));
     }
     Ok(cards
         .into_iter()
@@ -101,7 +101,7 @@ pub fn select(cards: Vec<Card>, wanted: &[Bdf]) -> Result<Vec<Card>, Outcome> {
         .collect())
 }
 
-/// Every selected Tesla V100 in this machine, with its BAR0 mapped.
+/// Every selected card in this machine, with its BAR0 mapped.
 pub fn open_cards(wanted: &[Bdf], access: Access) -> Result<Vec<AnyUnit<'static>>, Outcome> {
     let sysfs = Path::new(SYSFS_PCI);
     let found = discover(sysfs).map_err(|e| refused(e.to_string()))?;
@@ -110,7 +110,7 @@ pub fn open_cards(wanted: &[Bdf], access: Access) -> Result<Vec<AnyUnit<'static>
         .map(|card| {
             let bar = MmapBar0::open(&card.resource0(sysfs), access)
                 .map_err(|e| refused(format!("{}: {e}", card.bdf.short())))?;
-            let regs = Regs::new(Box::new(bar) as Box<dyn Bar0>, access);
+            let regs = Regs::new(Box::new(bar) as Box<dyn Bar0>, access, card.model.chip);
             Ok(Unit { card, regs })
         })
         .collect()
@@ -192,7 +192,7 @@ mod tests {
         );
         assert_eq!(
             pick(&["0000:05:00.0"]).unwrap_err().summary,
-            "no Tesla V100 at 0000:05:00.0"
+            "no supported card at 0000:05:00.0"
         );
     }
 }

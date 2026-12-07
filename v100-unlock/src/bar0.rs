@@ -2,10 +2,11 @@
 //!
 //! [`Bar0`] is the raw 32-bit access a backend provides. [`Regs`] is the only way
 //! the rest of the crate touches it, so every access is checked for alignment and
-//! range, and nothing can read the write-only multicast window.
+//! range, and nothing can read a GV100's write-only multicast window or touch a
+//! GP100's broadcast window.
 
 use crate::error::Error;
-use crate::regs::{BAR0_SIZE, BOOT0_GV100, NO_READ, PMC_BOOT_0};
+use crate::regs::{Chip, BAR0_SIZE, PMC_BOOT_0};
 
 /// Raw register access, implemented by the mmap backend and the simulator.
 pub trait Bar0 {
@@ -39,20 +40,27 @@ pub enum Access {
     ReadWrite,
 }
 
-/// A card's registers, behind the checks.
+/// A card's registers, behind the checks. The chip decides the canary value
+/// and which offsets are forbidden.
 pub struct Regs<B> {
     bar: B,
     access: Access,
+    chip: Chip,
 }
 
 impl<B: Bar0> Regs<B> {
-    pub fn new(bar: B, access: Access) -> Self {
-        Self { bar, access }
+    pub fn new(bar: B, access: Access, chip: Chip) -> Self {
+        Self { bar, access, chip }
+    }
+
+    /// Which HBM2 generation this card carries.
+    pub fn chip(&self) -> Chip {
+        self.chip
     }
 
     pub fn read(&self, off: u32) -> Result<u32, Error> {
         check(off)?;
-        if NO_READ.contains(&off) {
+        if self.chip.no_read().contains(&off) {
             return Err(Error::Forbidden(off));
         }
         Ok(self.bar.read32(off))
@@ -63,15 +71,19 @@ impl<B: Bar0> Regs<B> {
         if self.access == Access::ReadOnly {
             return Err(Error::ReadOnly);
         }
+        if self.chip.no_write().contains(&off) {
+            return Err(Error::NoBroadcast(off));
+        }
         self.bar.write32(off, val);
         Ok(())
     }
 
-    /// Fails unless PMC_BOOT_0 reads as a GV100.
+    /// Fails unless PMC_BOOT_0 reads as this card's chip.
     pub fn canary(&self) -> Result<(), Error> {
+        let expected = self.chip.boot0();
         match self.read(PMC_BOOT_0)? {
-            BOOT0_GV100 => Ok(()),
-            found => Err(Error::Canary { found }),
+            value if value == expected => Ok(()),
+            found => Err(Error::Canary { found, expected }),
         }
     }
 }

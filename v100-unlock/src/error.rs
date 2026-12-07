@@ -3,20 +3,23 @@
 use std::fmt;
 
 use crate::pll::LOCK_TIMEOUT;
-use crate::regs::{Coeff, BOOT0_GV100};
+use crate::regs::{Chip, Coeff, BOOT0_GP100};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Error {
     /// A read inside the write-only multicast window.
     Forbidden(u32),
+    /// A write inside a GP100's broadcast window: the PRI ring can hang.
+    NoBroadcast(u32),
     Misaligned(u32),
     OutOfRange(u32),
     /// A write through a read-only mapping.
     ReadOnly,
     Io(String),
-    /// PMC_BOOT_0 is wrong: not a GV100, or its register bus is hung.
+    /// PMC_BOOT_0 is wrong: not this chip, or its register bus is hung.
     Canary {
         found: u32,
+        expected: u32,
     },
     /// A memory partition did not answer, or its PLL is not locked.
     Partition {
@@ -27,6 +30,7 @@ pub enum Error {
     /// The memory partitions hold different coefficients.
     Mixed {
         coeffs: Vec<u32>,
+        chip: Chip,
     },
     /// The PLLs did not lock in time.
     NotLocked {
@@ -55,22 +59,33 @@ impl fmt::Display for Error {
                 f,
                 "refusing to read 0x{off:06X}: write-only multicast register (reading it hangs the register bus)"
             ),
+            Error::NoBroadcast(off) => write!(
+                f,
+                "refusing to write 0x{off:06X}: GP100 broadcast PLL register (a broadcast write can hang the register bus)"
+            ),
             Error::Misaligned(off) => write!(f, "0x{off:06X} is not a 32-bit register offset"),
             Error::OutOfRange(off) => write!(f, "0x{off:06X} is outside BAR0"),
             Error::ReadOnly => write!(f, "BAR0 is mapped read-only"),
             Error::Io(msg) => write!(f, "{msg}"),
-            Error::Canary { found } => write!(
-                f,
-                "PMC_BOOT_0 reads 0x{found:08X}, not 0x{BOOT0_GV100:08X}: not a GV100, or its register bus is hung"
-            ),
+            Error::Canary { found, expected } => {
+                let chip = if *expected == BOOT0_GP100 {
+                    "GP100"
+                } else {
+                    "GV100"
+                };
+                write!(
+                    f,
+                    "PMC_BOOT_0 reads 0x{found:08X}, not 0x{expected:08X}: not a {chip}, or its register bus is hung"
+                )
+            }
             Error::Partition { index, cfg, coeff } => write!(
                 f,
                 "memory partition {index} is not answering or not locked (CFG 0x{cfg:08X}, COEFF 0x{coeff:08X})"
             ),
-            Error::Mixed { coeffs } => write!(
+            Error::Mixed { coeffs, chip } => write!(
                 f,
                 "memory partitions disagree on the clock ({}); reboot to reset",
-                tally(coeffs)
+                tally(coeffs, *chip)
             ),
             Error::NotLocked { coeff } => write!(
                 f,
@@ -89,7 +104,7 @@ impl std::error::Error for Error {}
 
 /// `15 at 877.5 MHz, 1 at 891.0 MHz`: each distinct coefficient, in order of
 /// first appearance, with how many partitions hold it.
-fn tally(coeffs: &[u32]) -> String {
+fn tally(coeffs: &[u32], chip: Chip) -> String {
     let mut distinct: Vec<(u32, usize)> = Vec::new();
     for &coeff in coeffs {
         match distinct.iter_mut().find(|(c, _)| *c == coeff) {
@@ -99,7 +114,7 @@ fn tally(coeffs: &[u32]) -> String {
     }
     let parts: Vec<String> = distinct
         .iter()
-        .map(|&(coeff, count)| format!("{count} at {:.1} MHz", Coeff(coeff).mhz()))
+        .map(|&(coeff, count)| format!("{count} at {:.1} MHz", chip.mhz(Coeff(coeff))))
         .collect();
     parts.join(", ")
 }

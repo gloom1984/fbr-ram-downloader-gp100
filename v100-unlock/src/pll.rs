@@ -1,7 +1,9 @@
 //! Reading and changing one card's memory clock.
 //!
-//! The change is a single write of the new coefficient to the multicast
-//! register, then a wait for all 16 partition PLLs to lock. There is no
+//! On a GV100 the change is a single write of the new coefficient to the
+//! multicast register, then a wait for all 16 partition PLLs to lock. A GP100
+//! has no safe broadcast: its four HBM2 sites are programmed one unicast
+//! write at a time, then all four PLLs are waited for. There is no
 //! memory-clock-change alert, no self-refresh and no PLL disable/relock cycle.
 //! If the PLLs do not lock, the previous coefficient is written back.
 
@@ -10,9 +12,7 @@ use std::time::Duration;
 use crate::bar0::{Bar0, Regs};
 use crate::clock::Clock;
 use crate::error::Error;
-use crate::regs::{
-    fbpa_cfg, fbpa_coeff, is_bus_error, Coeff, CFG_PLL_LOCK, FBPA_COUNT, HBMPLL_COEFF_MC,
-};
+use crate::regs::{is_bus_error, Coeff, CFG_PLL_LOCK};
 
 /// How long the PLLs get to lock after a coefficient write.
 pub const LOCK_TIMEOUT: Duration = Duration::from_millis(500);
@@ -27,9 +27,12 @@ pub struct Locked {
 /// The card's current coefficient. Fails unless every partition answers, is
 /// locked, and agrees.
 pub fn survey<B: Bar0>(regs: &Regs<B>) -> Result<Coeff, Error> {
+    let chip = regs.chip();
     regs.canary()?;
-    let parts = (0..FBPA_COUNT)
-        .map(|i| Ok((regs.read(fbpa_cfg(i))?, regs.read(fbpa_coeff(i))?)))
+    let parts = chip
+        .sites()
+        .iter()
+        .map(|&site| Ok((regs.read(chip.cfg(site))?, regs.read(chip.coeff(site))?)))
         .collect::<Result<Vec<(u32, u32)>, Error>>()?;
     regs.canary()?;
     let unhealthy = |&(cfg, coeff): &(u32, u32)| {
@@ -43,6 +46,7 @@ pub fn survey<B: Bar0>(regs: &Regs<B>) -> Result<Coeff, Error> {
     if parts.iter().any(|&(_, coeff)| coeff != first) {
         return Err(Error::Mixed {
             coeffs: parts.iter().map(|&(_, c)| c).collect(),
+            chip,
         });
     }
     Ok(Coeff(first))
@@ -76,12 +80,24 @@ pub fn restore<B: Bar0>(regs: &Regs<B>, coeff: Coeff, clock: &dyn Clock) -> Resu
     })
 }
 
-/// One multicast write, then wait for lock and confirm the coefficient stuck.
+/// One programming sequence — a GV100's multicast write or a GP100's four
+/// unicast writes — then wait for lock and confirm the coefficient stuck.
 fn program<B: Bar0>(regs: &Regs<B>, coeff: Coeff, clock: &dyn Clock) -> Result<Locked, Error> {
+    let chip = regs.chip();
     regs.canary()?; // never write into a hung register bus
     let start = clock.now();
-    regs.write(HBMPLL_COEFF_MC, coeff.0)?;
-    regs.read(fbpa_coeff(0))?; // fence: read back through the same block
+    match chip.multicast() {
+        Some(multicast) => regs.write(multicast, coeff.0)?,
+        None => {
+            for &site in chip.sites() {
+                regs.write(chip.coeff(site), coeff.0)?;
+                // The bus can hang on any one write: check it is still
+                // alive before writing the next site into it.
+                regs.canary()?;
+            }
+        }
+    }
+    regs.read(chip.coeff(chip.sites()[0]))?; // fence: read back through the same block
     regs.canary()?;
     wait_for_lock(regs, coeff, clock, start)?;
     let elapsed = clock.now().saturating_sub(start);
@@ -114,8 +130,9 @@ fn wait_for_lock<B: Bar0>(
 }
 
 fn all_locked<B: Bar0>(regs: &Regs<B>) -> Result<bool, Error> {
-    for i in 0..FBPA_COUNT {
-        let cfg = regs.read(fbpa_cfg(i))?;
+    let chip = regs.chip();
+    for &site in chip.sites() {
+        let cfg = regs.read(chip.cfg(site))?;
         if is_bus_error(cfg) || cfg & CFG_PLL_LOCK == 0 {
             return Ok(false);
         }

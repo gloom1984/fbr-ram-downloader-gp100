@@ -1,6 +1,6 @@
 //! The command line.
 
-use crate::card::{Bdf, V100_MODELS};
+use crate::card::{Bdf, GP100_MODELS, V100_MODELS};
 use crate::regs::{REF_MHZ, STOCK_MDIV, STOCK_PLDIV};
 use crate::run::{Goal, MAX_NDIV};
 
@@ -8,19 +8,24 @@ pub const USAGE: &str = "\
 usage: v100-unlock <command> [options]
 
 commands:
-  status            show each Tesla V100's memory clock (read-only)
-  apply             raise the memory clock to 1053 MHz (+20%)
-  apply --sprint    raise it to 1080 MHz (+23%), for short runs
-  apply --ndiv N    set it to 27 MHz × N / 2, from the card's stock to
-                    N = 82 (1107 MHz); only 1053 MHz (N = 78) is validated
+  status            show each card's memory clock (read-only)
+  apply             raise the memory clock: V100 to 1053 MHz (+20%),
+                    P100 to 837 MHz (+17%)
+  apply --sprint    V100 to 1080 MHz (+23%), P100 to 850.5 MHz (+19%),
+                    for short runs
+  apply --ndiv N    set N directly (27 MHz × N / 2 steps), within each
+                    card's limits; only the daily clocks are validated
   restore           put the stock memory clock back
 
 options:
   --card BDF        only this card, e.g. 0000:08:00.0 (repeatable)
   --events          machine-readable progress; closing stdin cancels
-  --simulate N      N simulated cards: no hardware, no root
-  --demo            a 4-card simulated run: no hardware, no root
+  --simulate N      N simulated V100 cards: no hardware, no root
+  --simulate-p100 N N simulated P100 cards: no hardware, no root
+  --demo            a 4-card simulated V100 run: no hardware, no root
   --dry-run         survey and report, but write nothing
+  --gp100-live      allow writing a P100's memory PLL: GP100 writes are
+                    unverified on the stock driver and can hang the card
   -h, --help        this help
 
 Every selected card changes, or none does. The change is live and volatile:
@@ -43,10 +48,14 @@ pub enum Command {
 #[derive(Debug, PartialEq)]
 pub struct Cli {
     pub command: Command,
-    /// Cards to use; empty means every Tesla V100.
+    /// Cards to use; empty means every supported card.
     pub cards: Vec<Bdf>,
     pub events: bool,
     pub simulate: Option<usize>,
+    /// The simulated cards are P100s (`--simulate-p100`).
+    pub gp100_sim: bool,
+    /// Writing a P100's memory PLL is allowed (`--gp100-live`).
+    pub gp100_live: bool,
     /// Survey and report, but write nothing.
     pub dry_run: bool,
 }
@@ -66,6 +75,8 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         cards: Vec::new(),
         events: false,
         simulate: None,
+        gp100_sim: false,
+        gp100_live: false,
         dry_run: false,
     };
     while let Some(arg) = rest.next() {
@@ -77,11 +88,20 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             }
             "--card" => cli.cards.push(value(rest.next(), "--card")?.parse()?),
             "--events" => cli.events = true,
-            "--simulate" => cli.simulate = Some(simulated(value(rest.next(), "--simulate")?)?),
+            "--simulate" => {
+                one_simulation(&cli, "--simulate-p100")?;
+                cli.simulate = Some(simulated(value(rest.next(), "--simulate")?)?);
+            }
+            "--simulate-p100" => {
+                one_simulation(&cli, "--simulate")?;
+                cli.simulate = Some(simulated(value(rest.next(), "--simulate-p100")?)?);
+                cli.gp100_sim = true;
+            }
             // `--demo` is `--simulate 4`: the shape of the machine the hack
             // was qualified on.
             "--demo" => cli.simulate = Some(4),
             "--dry-run" => cli.dry_run = true,
+            "--gp100-live" => cli.gp100_live = true,
             "-h" | "--help" => cli.command = Command::Help,
             other => return Err(format!("unknown option {other:?}")),
         }
@@ -92,6 +112,14 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     cli.cards.sort();
     cli.cards.dedup();
     Ok(cli)
+}
+
+/// `--simulate` and `--simulate-p100` set different cards: give one.
+fn one_simulation(cli: &Cli, other: &str) -> Result<(), String> {
+    if cli.simulate.is_some() {
+        return Err(format!("give one simulation: --simulate or {other}"));
+    }
+    Ok(())
 }
 
 /// `apply` with a clock option: the option's goal, unless another clock
@@ -106,11 +134,16 @@ fn clock(command: Command, goal: Goal, option: &str) -> Result<Command, String> 
     }
 }
 
-/// An `--ndiv` value: from the lowest stock NDIV of any Tesla V100 up to
-/// [`MAX_NDIV`]. Whether it is at or above a given card's stock is checked
-/// against that card.
+/// An `--ndiv` value: from the lowest stock NDIV of any supported card up to
+/// [`MAX_NDIV`]. Whether it is at or above a given card's stock, and at or
+/// below its ceiling, is checked against that card.
 pub fn parse_ndiv(text: &str) -> Result<u8, String> {
-    let min = V100_MODELS.iter().map(|m| m.stock_ndiv).min().unwrap_or(MAX_NDIV);
+    let min = V100_MODELS
+        .iter()
+        .chain(GP100_MODELS)
+        .map(|m| m.stock_ndiv)
+        .min()
+        .unwrap_or(MAX_NDIV);
     match text.parse() {
         Ok(n) if (min..=MAX_NDIV).contains(&n) => Ok(n),
         _ => {

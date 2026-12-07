@@ -105,7 +105,13 @@ v100-unlock restore               # return to stock clocks
 v100-unlock apply --demo          # 4-card simulated run (no hardware, no root)
 ```
 
-Additional flags: `--card BDF` (repeatable), `--simulate N`, `--events`.
+Tesla P100 (GP100) cards are supported too: `apply` raises them to 837 MHz
+(+17%), with a ceiling of 850.5 MHz. A GP100 is programmed site by site and
+verified by its registers alone (no DRAM counters are known), and live GP100
+writes are unverified on the stock driver — so they need `--gp100-live`.
+Simulate with `--simulate-p100 N`.
+
+Additional flags: `--card BDF` (repeatable), `--simulate N`, `--simulate-p100 N`, `--events`, `--gp100-live`.
 
 ### Apply on boot (systemd)
 

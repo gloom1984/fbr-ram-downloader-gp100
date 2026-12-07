@@ -1,23 +1,29 @@
-//! A simulated GV100, for the tests and for `--simulate`.
+//! A simulated card — GV100 or GP100 — for the tests and for `--simulate`.
 //!
-//! It has the registers the tool uses: PMC_BOOT_0, the 16 partition PLLs (which
-//! lock 100 µs after a coefficient write), the write-only multicast coefficient,
-//! and DRAM cycle counters that run at the programmed clock. Faults reproduce
-//! the failures the real cards have shown.
+//! It has the registers the tool uses: PMC_BOOT_0, the partition PLLs (which
+//! lock 100 µs after a coefficient write), the GV100's write-only multicast
+//! coefficient or the GP100's four unicast site coefficients, and — on a
+//! GV100 — DRAM cycle counters that run at the programmed clock. Faults
+//! reproduce the failures the real cards have shown.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::bar0::Bar0;
+use crate::card::model_for;
 use crate::clock::Clock;
 use crate::regs::{
-    dram_counter_hi, dram_counter_lo, fbpa_cfg, fbpa_coeff, Coeff, BOOT0_GV100, FBPA_COUNT,
-    HBMPLL_COEFF_MC, HBM_PLL_COUNT, NO_READ, PMC_BOOT_0,
+    dram_counter_hi, dram_counter_lo, Chip, Coeff, GP100_BROADCAST, HBMPLL_COEFF_MC, HBM_PLL_COUNT,
+    NO_READ, PMC_BOOT_0,
 };
 
 const STOCK: Coeff = Coeff(0x0001_4102);
 const ODD_DIVIDERS: Coeff = Coeff(0x0001_4103);
+/// A GP100 ships at MDIV 1, NDIV 53, PLDIV 1: 715.5 MHz.
+const GP100_STOCK: Coeff = Coeff(0x0001_3501);
+/// A GP100 with MDIV 2 instead of its stock 1: dividers this tool refuses.
+const GP100_ODD_DIVIDERS: Coeff = Coeff(0x0001_3502);
 const CFG_UNLOCKED: u32 = 0x09;
 const CFG_LOCKED: u32 = 0x29;
 const LOCK_DELAY: Duration = Duration::from_micros(100);
@@ -28,6 +34,8 @@ const COUNTER_START: u64 = (1 << 36) - 3_000_000;
 const COUNTER_MASK: u64 = (1 << 36) - 1;
 const MIXED_PARTITION: usize = 3;
 const DEAD_PARTITION: usize = 5;
+/// A GP100 has four sites, so its dead partition is one of those.
+const GP100_DEAD_PARTITION: usize = 1;
 const SLOW_METER: f64 = 0.95;
 /// A preempted card stalls every 7th counter read for 2 ms.
 const STALL_EVERY: u64 = 7;
@@ -94,12 +102,13 @@ pub enum Fault {
     LocksOnce,
     /// The register bus hangs when the meter reads a counter after a change.
     HangOnMeter,
-    /// The PLL runs with MDIV 3 instead of the stock 2.
+    /// The PLL runs with the wrong MDIV instead of the chip's stock one.
     OddDividers,
 }
 
 pub struct SimCard {
     device_id: u16,
+    chip: Chip,
     fault: Fault,
     clock: SimClock,
     state: RefCell<State>,
@@ -133,10 +142,21 @@ impl Counter {
 
 impl SimCard {
     pub fn new(clock: &SimClock, device_id: u16, ndiv: u8, fault: Fault) -> Self {
+        let chip = model_for(device_id)
+            .map(|model| model.chip)
+            .expect("a simulated card is a known device");
+        let stock = match chip {
+            Chip::Gv100 => STOCK,
+            Chip::Gp100 => GP100_STOCK,
+        };
+        let odd = match chip {
+            Chip::Gv100 => ODD_DIVIDERS,
+            Chip::Gp100 => GP100_ODD_DIVIDERS,
+        };
         let dividers = if fault == Fault::OddDividers {
-            ODD_DIVIDERS
+            odd
         } else {
-            STOCK
+            stock
         };
         let coeff = dividers.with_ndiv(ndiv);
         let counter = Counter {
@@ -153,6 +173,7 @@ impl SimCard {
         };
         Self {
             device_id,
+            chip,
             fault,
             clock: clock.clone(),
             state: RefCell::new(state),
@@ -165,6 +186,11 @@ impl SimCard {
     /// A healthy V100-SXM2-16GB at stock.
     pub fn v100(clock: &SimClock) -> Self {
         Self::new(clock, 0x1db1, STOCK.ndiv(), Fault::Healthy)
+    }
+
+    /// A healthy Tesla P100-PCIE-16GB at stock.
+    pub fn p100(clock: &SimClock) -> Self {
+        Self::new(clock, 0x15b8, GP100_STOCK.ndiv(), Fault::Healthy)
     }
 
     pub fn device_id(&self) -> u16 {
@@ -192,15 +218,26 @@ impl SimCard {
     }
 
     fn partition(&self, state: &State, i: usize, off: u32) -> Option<u32> {
-        let dead = self.fault == Fault::DeadPartition && i == DEAD_PARTITION;
-        let value = if off == fbpa_cfg(i) {
+        let sites = self.chip.sites();
+        let site = *sites.get(i)?;
+        let dead = self.fault == Fault::DeadPartition && i == self.dead_partition();
+        let value = if off == self.chip.cfg(site) {
             self.cfg(state)
-        } else if off == fbpa_coeff(i) {
+        } else if off == self.chip.coeff(site) {
             self.coeff(state, i)
         } else {
             return None;
         };
         Some(if dead { PRI_ERROR } else { value })
+    }
+
+    /// Which partition the [`Fault::DeadPartition`] kills: it must exist on
+    /// this chip.
+    fn dead_partition(&self) -> usize {
+        match self.chip {
+            Chip::Gv100 => DEAD_PARTITION,
+            Chip::Gp100 => GP100_DEAD_PARTITION,
+        }
     }
 
     fn cfg(&self, state: &State) -> u32 {
@@ -225,6 +262,11 @@ impl SimCard {
     }
 
     fn counter(&self, state: &State, j: usize, off: u32) -> Option<u32> {
+        // A GP100's DRAM counters are not known to anyone: the tool never
+        // reads them, and if it did, a PRI error would say so.
+        if self.chip == Chip::Gp100 {
+            return None;
+        }
         if off != dram_counter_lo(j) && off != dram_counter_hi(j) {
             return None;
         }
@@ -283,8 +325,8 @@ fn rate(coeff: Coeff, fault: Fault) -> f64 {
 impl Bar0 for SimCard {
     fn read32(&self, off: u32) -> u32 {
         assert!(
-            !NO_READ.contains(&off),
-            "read of the write-only multicast window at 0x{off:06X}"
+            !NO_READ.contains(&off) && !GP100_BROADCAST.contains(&off),
+            "read of a forbidden window at 0x{off:06X}"
         );
         let state = self.state.borrow();
         if self.hangs_now(&state, off) {
@@ -297,22 +339,36 @@ impl Bar0 for SimCard {
             return if self.fault == Fault::NotGv100 {
                 OTHER_CHIP
             } else {
-                BOOT0_GV100
+                self.chip.boot0()
             };
         }
-        (0..FBPA_COUNT)
+        (0..self.chip.sites().len())
             .find_map(|i| self.partition(&state, i, off))
             .or_else(|| (0..HBM_PLL_COUNT).find_map(|j| self.counter(&state, j, off)))
             .unwrap_or(PRI_ERROR)
     }
 
     fn write32(&self, off: u32, val: u32) {
+        assert!(
+            !GP100_BROADCAST.contains(&off),
+            "write of the GP100 broadcast window at 0x{off:06X}"
+        );
         let mut state = self.state.borrow_mut();
         state.writes.push((off, val));
         if self.hung.get() {
             self.writes_while_hung.set(self.writes_while_hung.get() + 1);
         }
-        if off == HBMPLL_COEFF_MC && !self.hung.get() && self.fault != Fault::IgnoresWrites {
+        let programs = match self.chip {
+            Chip::Gv100 => off == HBMPLL_COEFF_MC,
+            // A GP100 is programmed one unicast site coefficient at a time;
+            // every site write reprograms the (single) simulated PLL.
+            Chip::Gp100 => self
+                .chip
+                .sites()
+                .iter()
+                .any(|&site| off == self.chip.coeff(site)),
+        };
+        if programs && !self.hung.get() && self.fault != Fault::IgnoresWrites {
             self.program(&mut state, Coeff(val));
         }
     }

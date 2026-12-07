@@ -4,7 +4,7 @@ use v100_unlock::bar0::{Access, Regs};
 use v100_unlock::error::Error;
 use v100_unlock::meter::{measure, on_target, rates};
 use v100_unlock::pll::{set_coeff, survey};
-use v100_unlock::regs::{Coeff, HBMPLL_COEFF_MC};
+use v100_unlock::regs::{Chip, Coeff, HBMPLL_COEFF_MC};
 use v100_unlock::sim::{Fault, SimCard, SimClock};
 
 const STOCK: Coeff = Coeff(0x0001_4102);
@@ -15,7 +15,10 @@ const MC: u32 = HBMPLL_COEFF_MC;
 fn survey_reads_the_one_locked_coefficient() {
     let clock = SimClock::new();
     let sim = SimCard::v100(&clock);
-    assert_eq!(survey(&Regs::new(&sim, Access::ReadOnly)), Ok(STOCK));
+    assert_eq!(
+        survey(&Regs::new(&sim, Access::ReadOnly, Chip::Gv100)),
+        Ok(STOCK)
+    );
 }
 
 #[test]
@@ -24,11 +27,11 @@ fn survey_refuses_partitions_that_disagree_or_do_not_answer() {
     let mixed = SimCard::new(&clock, 0x1db1, 65, Fault::Mixed);
     let dead = SimCard::new(&clock, 0x1db1, 65, Fault::DeadPartition);
     assert!(matches!(
-        survey(&Regs::new(&mixed, Access::ReadOnly)),
+        survey(&Regs::new(&mixed, Access::ReadOnly, Chip::Gv100)),
         Err(Error::Mixed { .. })
     ));
     assert!(matches!(
-        survey(&Regs::new(&dead, Access::ReadOnly)),
+        survey(&Regs::new(&dead, Access::ReadOnly, Chip::Gv100)),
         Err(Error::Partition { index: 5, .. })
     ));
 }
@@ -37,7 +40,7 @@ fn survey_refuses_partitions_that_disagree_or_do_not_answer() {
 fn a_clock_change_is_one_multicast_write() {
     let clock = SimClock::new();
     let sim = SimCard::v100(&clock);
-    let regs = Regs::new(&sim, Access::ReadWrite);
+    let regs = Regs::new(&sim, Access::ReadWrite, Chip::Gv100);
 
     let locked = set_coeff(&regs, STOCK, DAILY, &clock).unwrap();
 
@@ -54,7 +57,7 @@ fn a_clock_change_is_one_multicast_write() {
 fn a_pll_that_will_not_lock_is_put_back() {
     let clock = SimClock::new();
     let sim = SimCard::new(&clock, 0x1db1, 65, Fault::NoLockAbove(70));
-    let regs = Regs::new(&sim, Access::ReadWrite);
+    let regs = Regs::new(&sim, Access::ReadWrite, Chip::Gv100);
 
     let err = set_coeff(&regs, STOCK, DAILY, &clock).unwrap_err();
 
@@ -67,7 +70,7 @@ fn a_pll_that_will_not_lock_is_put_back() {
 fn a_hung_register_bus_stops_all_access_to_that_card() {
     let clock = SimClock::new();
     let sim = SimCard::new(&clock, 0x1db1, 65, Fault::HangOnWrite);
-    let regs = Regs::new(&sim, Access::ReadWrite);
+    let regs = Regs::new(&sim, Access::ReadWrite, Chip::Gv100);
 
     let err = set_coeff(&regs, STOCK, DAILY, &clock).unwrap_err();
 
@@ -92,7 +95,7 @@ fn rates_survive_the_36_bit_counter_wrap() {
 fn the_meter_reads_the_live_memory_clock() {
     let clock = SimClock::new();
     let sim = SimCard::v100(&clock);
-    let regs = Regs::new(&sim, Access::ReadWrite);
+    let regs = Regs::new(&sim, Access::ReadWrite, Chip::Gv100);
 
     let before = measure(&[&regs], &clock).remove(0).unwrap();
     set_coeff(&regs, STOCK, DAILY, &clock).unwrap();
@@ -115,7 +118,7 @@ fn on_target_allows_one_mhz_on_every_pll() {
 fn a_preempted_counter_read_does_not_skew_the_measurement() {
     let clock = SimClock::new();
     let sim = SimCard::new(&clock, 0x1db1, 65, Fault::Preempted);
-    let regs = Regs::new(&sim, Access::ReadOnly);
+    let regs = Regs::new(&sim, Access::ReadOnly, Chip::Gv100);
 
     let rates = measure(&[&regs], &clock).remove(0).unwrap();
 
@@ -128,7 +131,7 @@ fn a_preempted_counter_read_does_not_skew_the_measurement() {
 fn a_write_that_does_not_stick_is_caught() {
     let clock = SimClock::new();
     let sim = SimCard::new(&clock, 0x1db1, 65, Fault::IgnoresWrites);
-    let regs = Regs::new(&sim, Access::ReadWrite);
+    let regs = Regs::new(&sim, Access::ReadWrite, Chip::Gv100);
 
     let err = set_coeff(&regs, STOCK, DAILY, &clock).unwrap_err();
 
@@ -157,7 +160,7 @@ fn status_reports_a_broken_card_without_hiding_the_good_ones() {
             bdf: format!("0000:{bus:02x}:00.0").parse().unwrap(),
             model: model_for(0x1db1).unwrap(),
         },
-        regs: Regs::new(sim, Access::ReadOnly),
+        regs: Regs::new(sim, Access::ReadOnly, Chip::Gv100),
     };
     let units = [unit(4, &good), unit(6, &dead), unit(8, &tuned)];
 
@@ -192,7 +195,7 @@ fn status_flags_a_clock_that_measures_wrong() {
             bdf: "0000:04:00.0".parse().unwrap(),
             model: model_for(0x1db1).unwrap(),
         },
-        regs: Regs::new(&slow, Access::ReadOnly),
+        regs: Regs::new(&slow, Access::ReadOnly, Chip::Gv100),
     }];
 
     let (lines, all_ok) = status(&units, &clock);
@@ -250,7 +253,7 @@ fn counter_read_retries_lo_when_hi_wraps_mid_read() {
 
     let clock = SimClock::new();
     let bar = WrapBar { phase: Cell::new(0) };
-    let regs = Regs::new(&bar, Access::ReadOnly);
+    let regs = Regs::new(&bar, Access::ReadOnly, Chip::Gv100);
     let rates = measure(&[&regs], &clock).remove(0).unwrap();
     assert!(
         (rates[0] - 1000.0).abs() < 0.01,

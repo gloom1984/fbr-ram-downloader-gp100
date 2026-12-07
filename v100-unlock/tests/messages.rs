@@ -13,6 +13,7 @@ use v100_unlock::card::{discover, model_for, Card};
 use v100_unlock::clock::{Clock, SystemClock};
 use v100_unlock::error::Error;
 use v100_unlock::mmap::MmapBar0;
+use v100_unlock::regs::{Chip, BOOT0_GV100};
 
 #[test]
 fn every_error_names_what_went_wrong() {
@@ -25,8 +26,15 @@ fn every_error_names_what_went_wrong() {
         (Error::OutOfRange(0x100_0000), "0x1000000 is outside BAR0"),
         (Error::ReadOnly, "read-only"),
         (
-            Error::Canary { found: u32::MAX },
+            Error::Canary {
+                found: u32::MAX,
+                expected: BOOT0_GV100,
+            },
             "PMC_BOOT_0 reads 0xFFFFFFFF, not 0x140000A1",
+        ),
+        (
+            Error::NoBroadcast(0x9A_1250),
+            "refusing to write 0x9A1250: GP100 broadcast PLL register",
         ),
         (
             Error::Partition {
@@ -61,13 +69,21 @@ fn every_error_names_what_went_wrong() {
 fn disagreeing_partitions_are_summarised_in_mhz() {
     let mut coeffs = vec![0x0001_4102; 16];
     coeffs[3] = 0x0001_4202;
-    let text = Error::Mixed { coeffs }.to_string();
+    let text = Error::Mixed {
+        coeffs,
+        chip: Chip::Gv100,
+    }
+    .to_string();
     assert_eq!(text, "memory partitions disagree on the clock (15 at 877.5 MHz, 1 at 891.0 MHz); reboot to reset");
 }
 
 #[test]
 fn a_stranded_card_says_it_could_not_be_put_back() {
-    let text = Error::Stranded(Box::new(Error::Canary { found: u32::MAX })).to_string();
+    let text = Error::Stranded(Box::new(Error::Canary {
+        found: u32::MAX,
+        expected: BOOT0_GV100,
+    }))
+    .to_string();
     assert!(text.ends_with("; the card could not be put back"), "{text}");
     assert!(Error::Stranded(Box::new(Error::ReadOnly)).is_fatal());
     assert!(!Error::NotLocked { coeff: 0 }.is_fatal());

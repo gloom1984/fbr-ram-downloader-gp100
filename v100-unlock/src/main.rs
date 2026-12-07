@@ -1,4 +1,5 @@
-//! `v100-unlock`: live HBM2 memory overclock for NVIDIA Tesla V100. See `--help`.
+//! `v100-unlock`: live HBM2 memory overclock for NVIDIA Tesla V100 and Tesla
+//! P100. See `--help`.
 
 fn main() {
     let args: Vec<String> = std::env::args_os()

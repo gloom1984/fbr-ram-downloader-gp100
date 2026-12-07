@@ -13,6 +13,8 @@ use v100_unlock::sim::{Fault, SimCard, SimClock};
 
 pub const V100: u16 = 0x1db1;
 pub const V100S: u16 = 0x1df6;
+pub const P100: u16 = 0x15b8;
+pub const P100S: u16 = 0x15f8;
 pub const OK: Fault = Fault::Healthy;
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -57,16 +59,24 @@ impl Rig {
         Rig::new(&vec![(V100, 65, OK); n])
     }
 
+    /// `n` healthy Tesla P100-PCIE-16GBs at stock.
+    pub fn p100s(n: usize) -> Rig {
+        Rig::new(&vec![(P100, 53, OK); n])
+    }
+
     pub fn units(&self) -> Vec<Unit<&SimCard>> {
         self.sims
             .iter()
             .enumerate()
-            .map(|(i, sim)| Unit {
-                card: Card {
-                    bdf: format!("0000:{:02x}:00.0", i + 4).parse().unwrap(),
-                    model: model_for(sim.device_id()).unwrap(),
-                },
-                regs: Regs::new(sim, Access::ReadWrite),
+            .map(|(i, sim)| {
+                let model = model_for(sim.device_id()).unwrap();
+                Unit {
+                    card: Card {
+                        bdf: format!("0000:{:02x}:00.0", i + 4).parse().unwrap(),
+                        model,
+                    },
+                    regs: Regs::new(sim, Access::ReadWrite, model.chip),
+                }
             })
             .collect()
     }
@@ -82,9 +92,14 @@ impl Rig {
         dry_run: bool,
     ) -> (Outcome, Vec<Line>) {
         let mut lines = Vec::new();
-        let outcome = run(&self.units(), goal, &self.clock, cancelled, dry_run, &mut |line| {
-            lines.push(line)
-        });
+        let outcome = run(
+            &self.units(),
+            goal,
+            &self.clock,
+            cancelled,
+            dry_run,
+            &mut |line| lines.push(line),
+        );
         (outcome, lines)
     }
 

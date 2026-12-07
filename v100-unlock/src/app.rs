@@ -9,13 +9,15 @@ use crate::clock::{Clock, SystemClock};
 use crate::host::{self, AnyUnit};
 use crate::outcome::{Kind, Outcome};
 use crate::protocol::{encode, Line};
+use crate::regs::Chip;
 use crate::run::{run, Goal, Unit};
 use crate::sim::{Fault, SimCard, SimClock};
 use crate::status::status;
 
 /// Simulated cards are V100-SXM2-16GBs at stock, from PCI bus 04 up.
 const SIM_DEVICE: u16 = 0x1db1;
-const SIM_STOCK_NDIV: u8 = 65;
+/// Simulated P100 cards (`--simulate-p100`) are P100-PCIE-16GBs at stock.
+const SIM_P100_DEVICE: u16 = 0x15b8;
 const SIM_FIRST_BUS: usize = 4;
 
 /// Run the program and return its exit status.
@@ -47,6 +49,17 @@ fn change(cli: &Cli, goal: Goal) -> i32 {
     // does; `--simulate` needs neither.)
     let access = if cli.dry_run { Access::ReadOnly } else { Access::ReadWrite };
     let outcome = with_cards(cli, access, |units, clock| {
+        // A GP100's live NDIV write is unverified on the stock driver: it can
+        // retrain the PHY wrong or hang the register bus. Require an explicit
+        // flag — in simulation as well as on hardware — so no path reaches a
+        // P100's registers by accident.
+        if !cli.dry_run && !cli.gp100_live && units.iter().any(|u| u.card.model.chip == Chip::Gp100)
+        {
+            return Outcome::new(
+                Kind::Refused,
+                "GP100 writes need --gp100-live: live NDIV writes on GP100 are unverified on the stock driver (a bad write can hang the card); nothing was changed",
+            );
+        }
         run(units, goal, clock, &host::cancelled, cli.dry_run, &mut |line| {
             out.line(&line)
         })
@@ -70,7 +83,7 @@ fn show_status(cli: &Cli) -> i32 {
             }
         }
         Ok(_) => {
-            eprint_line("v100-unlock: no Tesla V100 found");
+            eprint_line("v100-unlock: no supported card found");
             2
         }
         Err(refusal) => {
@@ -88,17 +101,23 @@ fn with_cards<T>(
 ) -> Result<T, Outcome> {
     if let Some(count) = cli.simulate {
         let clock = SimClock::realtime();
-        let cards = host::select(simulated_cards(count), &cli.cards)?;
+        let device = if cli.gp100_sim {
+            SIM_P100_DEVICE
+        } else {
+            SIM_DEVICE
+        };
+        let model = model_for(device).expect("the simulated device is known");
+        let cards = host::select(simulated_cards(count, device), &cli.cards)?;
         let sims: Vec<SimCard> = cards
             .iter()
-            .map(|_| SimCard::new(&clock, SIM_DEVICE, SIM_STOCK_NDIV, Fault::Healthy))
+            .map(|_| SimCard::new(&clock, device, model.stock_ndiv, Fault::Healthy))
             .collect();
         let units: Vec<AnyUnit> = cards
             .into_iter()
             .zip(&sims)
             .map(|(card, sim)| Unit {
+                regs: Regs::new(Box::new(sim) as Box<dyn Bar0>, access, card.model.chip),
                 card,
-                regs: Regs::new(Box::new(sim) as Box<dyn Bar0>, access),
             })
             .collect();
         return Ok(job(&units, &clock));
@@ -112,8 +131,8 @@ fn with_cards<T>(
     Ok(job(&units, &SystemClock::new()))
 }
 
-fn simulated_cards(count: usize) -> Vec<Card> {
-    let model = model_for(SIM_DEVICE).expect("the simulated device is a Tesla V100");
+fn simulated_cards(count: usize, device: u16) -> Vec<Card> {
+    let model = model_for(device).expect("the simulated device is known");
     (0..count)
         .map(|i| {
             let bdf = format!("0000:{:02x}:00.0", SIM_FIRST_BUS + i);
