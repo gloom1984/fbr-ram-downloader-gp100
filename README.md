@@ -1,6 +1,13 @@
 **we recommend disabling ecc to avoid page retirement if you land on a bad clock**
 # FBR RAM Downloader NVIDIA
 
+> **Fork note:** this is a fork of [FBR-ROM/FBR-RAM-Downloader](https://github.com/FBR-ROM/FBR-RAM-Downloader)
+> with **GP100 (Tesla P100) HBM2 support** added: per-chip register facts, unicast-only PLL
+> writes, a `--gp100-live` gate, register-readback verification and field stability data from
+> 2× Tesla P100-PCIE-16GB + 1× Tesla V100-SXM2. The GV100 (V100) path is unchanged, byte for
+> byte. Details: [GP100 (Tesla P100) support](#gp100-tesla-p100-support) · upstream discussion:
+> [FBR-ROM/FBR-RAM-Downloader#3](https://github.com/FBR-ROM/FBR-RAM-Downloader/issues/3).
+
 Live HBM2 memory clock unlock for every NVIDIA Tesla V100 in a machine — no VBIOS flash, no driver reload, no reboot — wrapped in a 4-color cracktro, with a `--headless` mode for scripts and systemd.
 
 Greetings: Amp Code, Defame, DNV, Eth Strat, Franck (TP art), Gary, Gina, Helix Collective, Jeeva, Jensen Huang, Manik, Nvidia, Nous Research, Onslaught, Rob, Stableshaman, Thinking Machines, Ziggy.
@@ -109,7 +116,8 @@ Tesla P100 (GP100) cards are supported too: `apply` raises them to 837 MHz
 (+17%), with a ceiling of 850.5 MHz. A GP100 is programmed site by site and
 verified by its registers alone (no DRAM counters are known), and live GP100
 writes are unverified on the stock driver — so they need `--gp100-live`.
-Simulate with `--simulate-p100 N`.
+Simulate with `--simulate-p100 N`. Stability is per-card — validate before daily
+use (see [GP100 (Tesla P100) support](#gp100-tesla-p100-support)).
 
 Additional flags: `--card BDF` (repeatable), `--simulate N`, `--simulate-p100 N`, `--events`, `--gp100-live`.
 
@@ -132,6 +140,74 @@ WantedBy=multi-user.target
 ```sh
 sudo systemctl enable --now v100-unlock.service
 ```
+
+## GP100 (Tesla P100) support
+
+Tesla P100 (GP100) cards get the same live HBM2 memory-clock treatment as the
+V100s — but GP100 differs from GV100 in every register fact, so it runs on its
+own code path. P100s are plentiful ex-datacenter HBM2 hardware and the stock
+715.5 MHz leaves headroom on the table; the silicon margin, however, is per-card,
+so every GP100 write is gated, canaried and register-verified.
+
+### Register facts
+
+| Fact | Value |
+|---|---|
+| PLL registers | `HBMPLL_CFG 0x901248`, `HBMPLL_COEFF 0x901250`, each + site × `0x4000` |
+| Sites that answer | 2, 6, 10, 14 — programmed one by one (unicast) |
+| Broadcast window | `0x9A1000..0x9A2000` — never read, never written (PRI-hang risk) |
+| Memory clock | 27 × NDIV / 2 MHz (MDIV 1, PLDIV 1); stock NDIV 53 = 715.5 MHz |
+| PLL lock bit | CFG bit 5, the same as GV100 |
+| Verification | register readback + lock wait only — no GP100 DRAM counters are known |
+
+COEFF values for the ladder: stock 53 = `0x00013501` (715.5 MHz), 59 =
+`0x00013B01` (796.5), 62 = `0x00013E01` (837), 63 = `0x00013F01` (850.5).
+Values ≥ 64 (864 MHz and up) failed text-diff tests (3/21) at a 1328 MHz core
+and are refused by the tool.
+
+### How a GP100 write happens
+
+Four unicast site writes — never the GV100 multicast register, never the broadcast
+window. Between site writes the code re-reads `PMC_BOOT_0` as a canary: if the bus
+stopped answering, the loop halts instead of writing into a hung PRI. Every write
+is followed by a readback of CFG/COEFF and a wait on the lock bit. Any GP100 write
+requires `--gp100-live`: live NDIV writes are unvalidated on the stock driver and
+can hang the card. `status`, `--dry-run` and `--simulate-p100 N` write nothing.
+
+### Field stability data (one sample, ECC on)
+
+2× Tesla P100-PCIE-16GB (device id 0x15f8, VBIOS 86.00.41.00.06, driver
+580.196.07) under inference load with long prefills:
+
+- **NDIV 62 (837 MHz, +17%)** — a 14/14 quality battery passed, but a 100,411-token
+  prefill hit **uncorrectable ECC errors** (2 volatile errors on the GPU that had
+  1 historical retired single-bit page). The engine died; the card needed a reboot.
+- **NDIV 59 (796.5 MHz, +11%)** — battery 14/14 plus a 141,571-token prefill at
+  2122.5 tok/s: zero ECC errors, zero Xids. This is the daily clock.
+
+Per-card margin varies — other public P100 reports describe 837 MHz as clean over
+130+ runs on a different sample. Rule of thumb from our work: **+10% is reliably
+stable, +15% is a lottery**. With ECC enabled the error is at least caught instead
+of silently corrupting data — but it still costs a crash. The tool warns whenever
+a goal steps beyond validated values ("not validated: memtest it before relying on
+it"); treat every non-ladder NDIV as unproven until you soak it yourself.
+
+### Verifying the live clock
+
+`nvidia-smi --query-gpu=clocks.current.memory` reports the driver's cached stock
+number, not the live PLL — the registers are the only source of truth. A safe
+read-only way to inspect them: open the card's `resource0` sysfs file, mmap one
+4 KiB BAR0 page at a time `PROT_READ`, check `PMC_BOOT_0` identifies a GP100
+(chip 0x130) before reading anything else, then read `HBMPLL_CFG`/`HBMPLL_COEFF`
+per site with aligned 32-bit loads.
+
+### Safety
+
+- The change is live and volatile: a reboot puts stock clocks back.
+- Order of operations: `--simulate-p100` → `--dry-run` → one card → the machine.
+- After any change, watch ECC:
+  `nvidia-smi --query-gpu=index,ecc.errors.uncorrected.volatile.total,ecc.errors.corrected.volatile.total --format=csv,noheader`
+- After an uncorrectable ECC event, reset the card (reboot) before relying on it again.
 
 ## The numbers & how it works
 
