@@ -149,6 +149,36 @@ own code path. P100s are plentiful ex-datacenter HBM2 hardware and the stock
 715.5 MHz leaves headroom on the table; the silicon margin, however, is per-card,
 so every GP100 write is gated, canaried and register-verified.
 
+### Verified clocks (field data, one sample)
+
+| NDIV | MHz | Δ vs stock | Status on our P100-PCIE sample |
+|---|---|---|---|
+| 53 | 715.5 | — | stock |
+| 59 | 796.5 | +11% | **daily clock** — battery 14/14, 141,571-token prefill clean, zero ECC |
+| 62 | 837 | +17% | **fails** — uncorrectable ECC on a 100,411-token prefill |
+| 63 | 850.5 | +19% | untested (`--sprint` level) |
+| ≥ 64 | ≥ 864 | — | refused by the tool (text-diff 3/21) |
+
+Per-card margin varies (another public sample runs 837 MHz clean over 130+ runs),
+so validate before daily use — the rule of thumb from our work: **+10% is
+reliably stable, +15% is a lottery**.
+
+### Using it
+
+```sh
+v100-unlock status                                        # live clocks of every card (read-only)
+v100-unlock apply --simulate-p100 2 --ndiv 59             # rehearsal: 2 simulated P100s, no root
+sudo v100-unlock apply --card 0000:01:00.0 --dry-run      # survey the real cards, write nothing
+sudo v100-unlock apply --ndiv 59 --gp100-live             # 796.5 MHz — the verified daily clock
+sudo v100-unlock apply --ndiv 59 --gp100-live --card 0000:01:00.0   # ...one card at a time
+sudo v100-unlock status --card 0000:01:00.0               # afterwards: the registers are the truth
+sudo v100-unlock restore --gp100-live                     # back to stock (a reboot does it too)
+```
+
+Avoid a bare `apply` on a P100: its default goal is 837 MHz, the clock our sample
+fails. Name the NDIV explicitly (`--ndiv 59`) and keep `--gp100-live` — it is
+required for every GP100 write, `restore` included.
+
 ### Register facts
 
 | Fact | Value |
